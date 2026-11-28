@@ -1,0 +1,19 @@
+# tsauth: static Go binary on distroless (no shell, nonroot). Multi-arch: tests run on the build
+# platform, the binary is cross-compiled for TARGETARCH.
+FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
+WORKDIR /src
+COPY go.mod ./
+COPY *.go ./
+COPY testdata ./testdata
+ARG VERSION=dev
+ARG TARGETOS=linux
+ARG TARGETARCH
+ENV CGO_ENABLED=0 GOFLAGS=-trimpath
+RUN go vet ./... && go test -count=1 ./... \
+ && GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags "-s -w -X main.version=${VERSION} -buildid=" -o /out/tsauth .
+
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+COPY --from=build /out/tsauth /tsauth
+USER 65532:65532
+EXPOSE 8080
+ENTRYPOINT ["/tsauth"]

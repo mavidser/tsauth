@@ -1,0 +1,12 @@
+{
+  "Node": {"ID": 3, "StableID": "nCLIENT", "Name": "router.tailnet-example.ts.net.", "Tags": ["tag:client-acme-net"],
+           "Addresses": ["100.64.0.30/32"]},
+  "UserProfile": {"ID": 20, "LoginName": "tagged-devices", "DisplayName": "Tagged Devices"},
+  "CapMap": {
+    "example.com/cap/apps": [
+      {"tier": "client-acme", "scope": "network", "apps": ["reports"]},
+      "not-an-object",
+      {"apps": ["grafana"]}
+    ]
+  }
+}

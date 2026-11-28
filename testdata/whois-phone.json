@@ -1,0 +1,8 @@
+{
+  "Node": {"ID": 2, "StableID": "nPHONE", "Name": "phone.tailnet-example.ts.net.", "Tags": null,
+           "Addresses": ["100.64.0.20/32"]},
+  "UserProfile": {"ID": 10, "LoginName": "alice@example.com", "DisplayName": "Alice"},
+  "CapMap": {
+    "example.com/cap/apps": [{"tier": "tailnet", "apps": ["grafana", "wiki"]}]
+  }
+}

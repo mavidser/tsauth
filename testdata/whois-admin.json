@@ -1,0 +1,9 @@
+{
+  "Node": {"ID": 1, "StableID": "nADMIN", "Name": "laptop.tailnet-example.ts.net.", "Tags": null,
+           "Addresses": ["100.64.0.10/32", "fd7a:115c:a1e0::10/128"]},
+  "UserProfile": {"ID": 10, "LoginName": "alice@example.com", "DisplayName": "Alice"},
+  "CapMap": {
+    "example.com/cap/apps": [{"tier": "*", "apps": ["*"]}],
+    "tailscale.com/cap/drive": [{"shares": ["*"]}]
+  }
+}

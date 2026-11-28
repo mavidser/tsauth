@@ -1,0 +1,6 @@
+{
+  "Node": {"ID": 4, "StableID": "nSRV", "Name": "server.tailnet-example.ts.net.", "Tags": null,
+           "Addresses": ["100.64.0.40/32"]},
+  "UserProfile": {"ID": 10, "LoginName": "alice@example.com", "DisplayName": "Alice"},
+  "CapMap": null
+}
