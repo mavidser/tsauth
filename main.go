@@ -2,7 +2,7 @@
 // It maps the client's tailnet IP to its Tailscale identity with tailscaled's LocalAPI whois
 // and allows the request iff the grant capability example.com/cap/apps lists the app for the tier.
 //
-//	GET /auth?app=<app>[&tier=<tier>]  200 + X-Tailscale-User/-Node/-Tags, or 403 (503 if tailscaled fails)
+//	GET /auth?app=<app>[&tier=<tier>[,<tier>...]]  200 + X-Tailscale-User/-Node/-Tags/-Tier, or 403 (503 if tailscaled fails)
 //	GET /healthz                       200 while the process runs
 //	GET /readyz                        200 when tailscaled's LocalAPI answers
 //
@@ -103,6 +103,36 @@ var (
 	validTier = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 )
 
+// maxTiers bounds the ?tier= list.
+const maxTiers = 8
+
+// parseTiers splits a comma-separated ?tier= value. Elements are trimmed and must each be a valid tier
+// name; "*" is rejected because a request names concrete tiers ("*" only means "all tiers" in a
+// capability value).
+func parseTiers(s string) ([]string, error) {
+	if strings.TrimSpace(s) == "" {
+		return nil, errors.New("empty tier list")
+	}
+	parts := strings.Split(s, ",")
+	if len(parts) > maxTiers {
+		return nil, fmt.Errorf("too many tiers (%d, max %d)", len(parts), maxTiers)
+	}
+	tiers := make([]string, 0, len(parts))
+	for _, t := range parts {
+		t = strings.TrimSpace(t)
+		switch {
+		case t == "":
+			return nil, errors.New("empty element in tier list")
+		case t == "*":
+			return nil, errors.New(`tier "*" is not allowed in a request`)
+		case !validTier.MatchString(t):
+			return nil, fmt.Errorf("invalid tier %q", t)
+		}
+		tiers = append(tiers, t)
+	}
+	return tiers, nil
+}
+
 // Server handles the forwardAuth requests.
 type Server struct {
 	cfg   *Config
@@ -152,10 +182,11 @@ func clientIP(r *http.Request) (netip.Addr, error) {
 	return ip.Unmap().WithZone(""), nil
 }
 
-// target returns (app, tier) from the query, falling back to X-Forwarded-Host.
-func (s *Server) target(r *http.Request) (app, tier string, err error) {
+// target returns (app, tiers) from the query, falling back to X-Forwarded-Host. ?tier= may be a
+// comma-separated list; the tier derived from the host suffix is always a single tier.
+func (s *Server) target(r *http.Request) (app string, tiers []string, err error) {
 	q := r.URL.Query()
-	app, tier = strings.ToLower(q.Get("app")), strings.ToLower(q.Get("tier"))
+	app, tier := strings.ToLower(q.Get("app")), strings.ToLower(q.Get("tier"))
 	host := strings.ToLower(r.Header.Get("X-Forwarded-Host"))
 	if h, _, splitErr := net.SplitHostPort(host); splitErr == nil {
 		host = h
@@ -165,16 +196,20 @@ func (s *Server) target(r *http.Request) (app, tier string, err error) {
 	if app == "" {
 		app = label
 	}
-	if tier == "" {
-		tier = s.cfg.TierSuffixes[rest]
-	}
 	if !validApp.MatchString(app) {
-		return "", "", fmt.Errorf("no valid app (query app=, or X-Forwarded-Host %q)", host)
+		return "", nil, fmt.Errorf("no valid app (query app=, or X-Forwarded-Host %q)", host)
 	}
+	if tier != "" {
+		if tiers, err = parseTiers(tier); err != nil {
+			return "", nil, fmt.Errorf("query tier=%q: %w", tier, err)
+		}
+		return app, tiers, nil
+	}
+	tier = s.cfg.TierSuffixes[rest]
 	if !validTier.MatchString(tier) {
-		return "", "", fmt.Errorf("no valid tier (query tier=, or a TSAUTH_TIER_SUFFIXES entry for %q)", rest)
+		return "", nil, fmt.Errorf("no valid tier (query tier=, or a TSAUTH_TIER_SUFFIXES entry for %q)", rest)
 	}
-	return app, tier, nil
+	return app, []string{tier}, nil
 }
 
 func (s *Server) auth(w http.ResponseWriter, r *http.Request) {
@@ -197,7 +232,8 @@ func (s *Server) auth(w http.ResponseWriter, r *http.Request) {
 		deny(http.StatusForbidden, "-", "-", "-", err.Error())
 		return
 	}
-	app, tier, err := s.target(r)
+	app, tiers, err := s.target(r)
+	tier := strings.Join(tiers, ",") // as requested, for the logs
 	if err != nil {
 		deny(http.StatusForbidden, ip.String(), app, tier, err.Error())
 		return
@@ -213,7 +249,7 @@ func (s *Server) auth(w http.ResponseWriter, r *http.Request) {
 		deny(http.StatusServiceUnavailable, ip.String(), app, tier, err.Error())
 		return
 	}
-	d := Decide(who, s.cfg.Capability, tier, app)
+	d := Decide(who, s.cfg.Capability, tiers, app)
 	user, node, tags := identityHeaders(who)
 	if !d.Allow {
 		deny(http.StatusForbidden, ip.String(), app, tier, fmt.Sprintf("node=%s user=%s tags=%s: %s", node, user, tags, d.Reason))
@@ -222,8 +258,9 @@ func (s *Server) auth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Tailscale-User", user)
 	w.Header().Set("X-Tailscale-Node", node)
 	w.Header().Set("X-Tailscale-Tags", tags)
+	w.Header().Set("X-Tailscale-Tier", d.Tier)
 	w.Header().Set("Cache-Control", "no-store")
-	s.log.Printf("allow ip=%s app=%s tier=%s node=%s user=%s tags=%s reason=%q", ip, app, tier, node, user, tags, d.Reason)
+	s.log.Printf("allow ip=%s app=%s tier=%s matched=%s node=%s user=%s tags=%s reason=%q", ip, app, tier, d.Tier, node, user, tags, d.Reason)
 	w.WriteHeader(http.StatusOK)
 }
 

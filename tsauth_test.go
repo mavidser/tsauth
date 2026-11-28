@@ -49,16 +49,77 @@ func TestDecide(t *testing.T) {
 		{"whois-nocap.json", "tailnet", "grafana", false},
 	}
 	for _, c := range cases {
-		d := Decide(loadFixture(t, c.fixture), capName, c.tier, c.app)
+		d := Decide(loadFixture(t, c.fixture), capName, []string{c.tier}, c.app)
 		if d.Allow != c.allow {
 			t.Errorf("%s tier=%s app=%s: allow=%v want %v (%s)", c.fixture, c.tier, c.app, d.Allow, c.allow, d.Reason)
 		}
 	}
-	if d := Decide(loadFixture(t, "whois-admin.json"), "other.example/cap", "tailnet", "grafana"); d.Allow {
+	if d := Decide(loadFixture(t, "whois-admin.json"), "other.example/cap", []string{"tailnet"}, "grafana"); d.Allow {
 		t.Error("a different capability name must not grant access")
 	}
-	if d := Decide(nil, capName, "tailnet", "grafana"); d.Allow {
+	if d := Decide(nil, capName, []string{"tailnet"}, "grafana"); d.Allow {
 		t.Error("nil whois must deny")
+	}
+}
+
+// TestTierList covers ?tier= list parsing (parseTiers) and matching (Decide) together.
+func TestTierList(t *testing.T) {
+	const capName = "example.com/cap/apps"
+	// Grants in the opposite order to the requests below, to show the request order decides the match.
+	both := &WhoIs{CapMap: map[string][]json.RawMessage{capName: {
+		json.RawMessage(`{"tier": "client-acme", "apps": ["reports", "wiki"]}`),
+		json.RawMessage(`{"tier": "tailnet", "apps": ["wiki"]}`),
+	}}}
+	anyApp := &WhoIs{CapMap: map[string][]json.RawMessage{capName: {
+		json.RawMessage(`{"tier": "tailnet", "apps": ["*"]}`),
+	}}}
+	cases := []struct {
+		name, param string
+		who         *WhoIs
+		app         string
+		wantErr     string // substring; "" = parses
+		allow       bool
+		matched     string
+	}{
+		{"single tier", "tailnet", loadFixture(t, "whois-phone.json"), "grafana", "", true, "tailnet"},
+		{"single tier, no grant", "client-acme", loadFixture(t, "whois-phone.json"), "grafana", "", false, ""},
+		{"list, match on first", "tailnet,client-acme", loadFixture(t, "whois-phone.json"), "grafana", "", true, "tailnet"},
+		{"list, match on second", "tailnet,client-acme", loadFixture(t, "whois-client-net.json"), "reports", "", true, "client-acme"},
+		{"list with spaces", " tailnet , client-acme ", loadFixture(t, "whois-client-net.json"), "reports", "", true, "client-acme"},
+		{"list, first requested tier wins", "tailnet,client-acme", both, "wiki", "", true, "tailnet"},
+		{"list, first requested tier wins (reversed)", "client-acme,tailnet", both, "wiki", "", true, "client-acme"},
+		{"list, no match", "tailnet,client-other", loadFixture(t, "whois-client-net.json"), "reports", "", false, ""},
+		{"list, app not granted in any tier", "tailnet,client-acme", both, "grafana", "", false, ""},
+		{"capability tier *", "client-acme,client-other", loadFixture(t, "whois-admin.json"), "grafana", "", true, "client-acme"},
+		{"capability app *", "client-acme,tailnet", anyApp, "anything", "", true, "tailnet"},
+		{"* in request", "tailnet,*", nil, "", `tier "*" is not allowed`, false, ""},
+		{"* alone in request", "*", nil, "", `tier "*" is not allowed`, false, ""},
+		{"empty element", "tailnet,,client-acme", nil, "", "empty element", false, ""},
+		{"trailing comma", "tailnet,", nil, "", "empty element", false, ""},
+		{"blank element", "tailnet, ", nil, "", "empty element", false, ""},
+		{"empty list", "", nil, "", "empty tier list", false, ""},
+		{"blank list", "  ", nil, "", "empty tier list", false, ""},
+		{"8 tiers ok", "a,b,c,d,e,f,g,tailnet", loadFixture(t, "whois-phone.json"), "wiki", "", true, "tailnet"},
+		{"too many tiers", "a,b,c,d,e,f,g,h,i", nil, "", "too many tiers", false, ""},
+		{"invalid tier name", "tailnet,client_acme", nil, "", "invalid tier", false, ""},
+		{"uppercase tier name", "Tailnet", nil, "", "invalid tier", false, ""},
+	}
+	for _, c := range cases {
+		tiers, err := parseTiers(c.param)
+		if c.wantErr != "" {
+			if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+				t.Errorf("%s: parseTiers(%q) err=%v want %q", c.name, c.param, err, c.wantErr)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: parseTiers(%q): %v", c.name, c.param, err)
+			continue
+		}
+		d := Decide(c.who, capName, tiers, c.app)
+		if d.Allow != c.allow || d.Tier != c.matched {
+			t.Errorf("%s: tiers=%v app=%s: allow=%v tier=%q want %v %q (%s)", c.name, tiers, c.app, d.Allow, d.Tier, c.allow, c.matched, d.Reason)
+		}
 	}
 }
 
@@ -147,6 +208,15 @@ func TestAuthHandler(t *testing.T) {
 		{"unknown suffix, no tier", traefik, "/auth", "100.64.0.10", "grafana.other.example.net", 403},
 		{"bad app name", traefik, "/auth?app=Who%20Ami", "100.64.0.10", "grafana.tailnet.example.com", 403},
 		{"star is not an app", traefik, "/auth?app=*", "100.64.0.10", "grafana.tailnet.example.com", 403},
+		{"tier list, match on second", traefik, "/auth?app=reports&tier=tailnet,client-acme", "100.64.0.30", "", 200},
+		{"tier list, encoded spaces", traefik, "/auth?app=reports&tier=tailnet%2C%20client-acme", "100.64.0.30", "", 200},
+		{"tier list overrides host tier", traefik, "/auth?app=reports&tier=tailnet,client-acme", "100.64.0.30", "reports.tailnet.example.com", 200},
+		{"tier list, no match", traefik, "/auth?app=reports&tier=tailnet,client-other", "100.64.0.30", "", 403},
+		{"tier list with *", traefik, "/auth?app=grafana&tier=tailnet,*", "100.64.0.10", "", 403},
+		{"tier *", traefik, "/auth?app=grafana&tier=*", "100.64.0.10", "", 403},
+		{"tier list empty element", traefik, "/auth?app=grafana&tier=tailnet,,client-acme", "100.64.0.10", "", 403},
+		{"tier list too long", traefik, "/auth?app=grafana&tier=a,b,c,d,e,f,g,h,tailnet", "100.64.0.10", "", 403},
+		{"empty tier falls back to host", traefik, "/auth?app=grafana&tier=", "100.64.0.20", "grafana.tailnet.example.com", 200},
 	}
 	for _, c := range cases {
 		w := doAuth(s, c.remote, c.target, c.xff, c.xfh, nil)
@@ -172,9 +242,32 @@ func TestAuthHeaders(t *testing.T) {
 	if _, ok := w.Header()["X-Tailscale-Tags"]; !ok {
 		t.Error("X-Tailscale-Tags must always be present (possibly empty)")
 	}
+	if got := w.Header().Get("X-Tailscale-Tier"); got != "tailnet" {
+		t.Errorf("host-derived tier header %q", got)
+	}
 	w = doAuth(s, "10.0.1.7:1", "/auth?app=reports&tier=client-acme", "100.64.0.30", "", nil)
 	if w.Code != 200 || w.Header().Get("X-Tailscale-User") != "" || w.Header().Get("X-Tailscale-Tags") != "tag:client-acme-net" {
 		t.Errorf("tagged node: code=%d user=%q tags=%q", w.Code, w.Header().Get("X-Tailscale-User"), w.Header().Get("X-Tailscale-Tags"))
+	}
+	w = doAuth(s, "10.0.1.7:1", "/auth?app=reports&tier=tailnet,client-acme", "100.64.0.30", "", nil)
+	if w.Code != 200 || w.Header().Get("X-Tailscale-Tier") != "client-acme" {
+		t.Errorf("tier list: code=%d tier=%q", w.Code, w.Header().Get("X-Tailscale-Tier"))
+	}
+}
+
+func TestAuthLogsTierList(t *testing.T) {
+	fw := &fakeWhoIs{byIP: map[string]*WhoIs{"100.64.0.30": loadFixture(t, "whois-client-net.json")}}
+	s := testServer(t, fw)
+	var buf strings.Builder
+	s.log = log.New(&buf, "", 0)
+	doAuth(s, "10.0.1.7:1", "/auth?app=reports&tier=tailnet,client-acme", "100.64.0.30", "", nil)
+	if got := buf.String(); !strings.Contains(got, "allow ") || !strings.Contains(got, "tier=tailnet,client-acme matched=client-acme ") {
+		t.Errorf("allow log: %s", got)
+	}
+	buf.Reset()
+	doAuth(s, "10.0.1.7:1", "/auth?app=reports&tier=tailnet,*", "100.64.0.30", "", nil)
+	if got := buf.String(); !strings.Contains(got, "deny code=403") || !strings.Contains(got, `not allowed in a request`) {
+		t.Errorf("deny log: %s", got)
 	}
 }
 

@@ -11,7 +11,7 @@ tsauth sits behind Traefik. For each request it:
 1. takes the client address Traefik saw (`X-Forwarded-For`),
 2. asks the local `tailscaled` which node and user own that address (LocalAPI `whois`),
 3. reads the node's peer capabilities towards the host running tsauth (`CapMap`), and
-4. allows the request only if a capability value grants the requested **app** in the requested **tier**.
+4. allows the request only if a capability value grants the requested **app** in (one of) the requested **tier(s)**.
 
 Your policy file is then the single place that says who can open what:
 
@@ -39,9 +39,9 @@ The capability name (`example.com/cap/apps`) is yours to choose; use a domain yo
 
 ## The /auth contract
 
-`GET /auth[?app=<app>][&tier=<tier>]`
+`GET /auth[?app=<app>][&tier=<tier>[,<tier>...]]`
 
-* `200` and headers `X-Tailscale-User` (login name, empty for tagged nodes), `X-Tailscale-Node` (FQDN) and `X-Tailscale-Tags` (comma separated). All three are always set so Traefik's `authResponseHeaders` replaces any client-sent copies.
+* `200` and headers `X-Tailscale-User` (login name, empty for tagged nodes), `X-Tailscale-Node` (FQDN) and `X-Tailscale-Tags` (comma separated). All three are always set so Traefik's `authResponseHeaders` replaces any client-sent copies. `X-Tailscale-Tier` carries the requested tier that matched; list it in `authResponseHeaders` too if your app reads it (otherwise a client-sent copy passes through).
 * `403` denied (unknown peer, no matching grant, request not from a trusted proxy, bad input).
 * `503` tailscaled's LocalAPI failed. tsauth fails closed.
 * `405` for methods other than GET/HEAD.
@@ -52,7 +52,9 @@ How app and tier are chosen:
 * app = first DNS label of `X-Forwarded-Host`, tier = the entry of `TSAUTH_TIER_SUFFIXES` matching the rest of the host.
   With `TSAUTH_TIER_SUFFIXES=tailnet.example.com=tailnet`, `wiki.tailnet.example.com` is app `wiki`, tier `tailnet`.
 
-Matching rule: a capability value allows the request iff its `tier` equals the requested tier or is `"*"`, **and** its `apps` contains the requested app or `"*"`. Values without a `tier`, or that do not parse, never match. App and tier names must match `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`. `*` cannot be configured as a suffix tier.
+`?tier=` may list several tiers, comma separated, e.g. `?app=reports&tier=tailnet,client-acme`, for an app that more than one tier may open. Spaces around elements are trimmed. An empty element, more than 8 tiers, or `*` in the list is rejected with `403` (`*` would ask for every tier; it is only meaningful in a capability value). A host-derived tier is always a single tier.
+
+Matching rule: a capability value allows the request iff its `tier` equals one of the requested tiers or is `"*"`, **and** its `apps` contains the requested app or `"*"`. Requested tiers are tried in order; the first one granted is logged as `matched` and returned in `X-Tailscale-Tier`. Values without a `tier`, or that do not parse, never match. App and tier names must match `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`. `*` cannot be configured as a suffix tier.
 
 Capability value schema:
 
@@ -63,8 +65,9 @@ Capability value schema:
 `scope` is accepted but ignored. Every decision is logged to stdout:
 
 ```
-allow ip=100.64.0.10 app=wiki tier=tailnet node=laptop.tailnet-example.ts.net user=alice@example.com tags= reason="granted tier=* apps=*"
-deny code=403 ip=100.64.0.20 app=admin tier=tailnet node=phone... reason="no grant for tier=tailnet app=admin"
+allow ip=100.64.0.10 app=wiki tier=tailnet matched=tailnet node=laptop.tailnet-example.ts.net user=alice@example.com tags= reason="granted tier=* apps=*"
+allow ip=100.64.0.30 app=reports tier=tailnet,client-acme matched=client-acme node=router.tailnet-example.ts.net user= tags=tag:client-acme-net reason="granted tier=client-acme apps=reports"
+deny code=403 ip=100.64.0.20 app=admin tier=tailnet reason="node=phone... user=alice@example.com tags=: no grant for tier=tailnet app=admin"
 ```
 
 Other endpoints: `/healthz` (process is up) and `/readyz` (tailscaled's LocalAPI answers). The binary also has `-healthcheck` (probes `/readyz` on the local listener; for Docker healthchecks on a shell-less image) and `-version`.
@@ -109,11 +112,11 @@ http:
           - X-Tailscale-Node
           - X-Tailscale-Tags
     # Per-app override when the subdomain differs from the capability's app name,
-    # or the host is not covered by TSAUTH_TIER_SUFFIXES:
+    # or the host is not covered by TSAUTH_TIER_SUFFIXES. Several tiers may open one app:
     tsauth-reports:
       forwardAuth:
-        address: http://tsauth:8080/auth?app=reports&tier=client-acme
-        authResponseHeaders: [X-Tailscale-User, X-Tailscale-Node, X-Tailscale-Tags]
+        address: http://tsauth:8080/auth?app=reports&tier=tailnet,client-acme
+        authResponseHeaders: [X-Tailscale-User, X-Tailscale-Node, X-Tailscale-Tags, X-Tailscale-Tier]
 ```
 
 Or with Docker labels on an app:

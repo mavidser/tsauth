@@ -34,22 +34,25 @@ type CapEntry struct {
 	Scope string   `json:"scope,omitempty"`
 }
 
-// Decision is the outcome of a capability check.
+// Decision is the outcome of a capability check. Tier is the requested tier that matched (on allow).
 type Decision struct {
 	Allow  bool
 	Reason string
+	Tier   string
 }
 
-// Decide allows the request iff some value of capability capName has tier == tier (or "*") and
-// lists app (or "*"). Values that do not parse, or lack a tier, never match (fail closed).
-func Decide(w *WhoIs, capName, tier, app string) Decision {
+// Decide allows the request iff some value of capability capName has a tier in tiers (or "*") and
+// lists app (or "*"). tiers are tried in order, so Tier is the first requested tier that is granted.
+// Values that do not parse, or lack a tier, never match (fail closed).
+func Decide(w *WhoIs, capName string, tiers []string, app string) Decision {
 	if w == nil {
-		return Decision{false, "no whois"}
+		return Decision{Reason: "no whois"}
 	}
 	vals := w.CapMap[capName]
 	if len(vals) == 0 {
-		return Decision{false, "capability " + capName + " absent"}
+		return Decision{Reason: "capability " + capName + " absent"}
 	}
+	entries := make([]CapEntry, 0, len(vals))
 	bad := 0
 	for _, raw := range vals {
 		var e CapEntry
@@ -57,20 +60,25 @@ func Decide(w *WhoIs, capName, tier, app string) Decision {
 			bad++
 			continue
 		}
-		if e.Tier != "*" && e.Tier != tier {
-			continue
-		}
-		for _, a := range e.Apps {
-			if a == "*" || a == app {
-				return Decision{true, fmt.Sprintf("granted tier=%s apps=%s", e.Tier, strings.Join(e.Apps, ","))}
+		entries = append(entries, e)
+	}
+	for _, tier := range tiers {
+		for _, e := range entries {
+			if e.Tier != "*" && e.Tier != tier {
+				continue
+			}
+			for _, a := range e.Apps {
+				if a == "*" || a == app {
+					return Decision{true, fmt.Sprintf("granted tier=%s apps=%s", e.Tier, strings.Join(e.Apps, ",")), tier}
+				}
 			}
 		}
 	}
-	reason := fmt.Sprintf("no grant for tier=%s app=%s", tier, app)
+	reason := fmt.Sprintf("no grant for tier=%s app=%s", strings.Join(tiers, ","), app)
 	if bad > 0 {
 		reason += fmt.Sprintf(" (%d malformed capability values ignored)", bad)
 	}
-	return Decision{false, reason}
+	return Decision{Reason: reason}
 }
 
 // Identity headers passed to the app on allow. Always all three (possibly empty) so a client cannot
